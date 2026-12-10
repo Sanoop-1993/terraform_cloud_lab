@@ -1,0 +1,199 @@
+inboundCall:
+  name: "{{flow_name}}"
+  description: "{{flow_name}}"
+  division: "{{division_name}}"
+  startUpRef: "/inboundCall/tasks/task[STARTING_TASK_12]"
+  defaultLanguage: en-us
+  supportedLanguages:
+    en-us:
+      defaultLanguageSkill:
+        noValue: true
+      textToSpeech:
+        Amazon Polly:
+          voice: Joey
+  initialGreeting:
+    tts: Hello, this is the initial greeting.
+  settingsActionDefaults:
+    playAudioOnSilence:
+      allowedRepeatCount:
+        lit: 5
+      silenceDuration:
+        lit:
+          seconds: 1
+      timeout:
+        lit:
+          seconds: 40
+    detectSilence:
+      silenceDuration:
+        lit:
+          seconds: 1
+      timeout:
+        lit:
+          seconds: 40
+    callData:
+      processingPrompt:
+        noValue: true
+    collectInput:
+      interDigitTimeout:
+        lit:
+          seconds: 3
+      noEntryTimeout:
+        lit:
+          seconds: 5
+    dialByExtension:
+      interDigitTimeout:
+        lit:
+          seconds: 6
+    transferToUser:
+      connectTimeout:
+        noValue: true
+    transferToNumber:
+      connectTimeout:
+        noValue: true
+    transferToGroup:
+      connectTimeout:
+        noValue: true
+    transferToFlowSecure:
+      connectTimeout:
+        lit:
+          seconds: 15
+  settingsErrorHandling:
+    errorHandling:
+      disconnect:
+        none: true
+    preHandlingAudio:
+      tts: Sorry, an error occurred. Please try your call again.
+  settingsMenu:
+    extensionDialingMaxDelay:
+      lit:
+        seconds: 1
+    listenForExtensionDialing:
+      lit: true
+    menuSelectionTimeout:
+      lit:
+        seconds: 10
+    repeatCount:
+      lit: 3
+  settingsPrompts:
+    ensureAudioInPrompts: false
+    promptMediaToValidate:
+      - mediaType: audio
+      - mediaType: tts
+  settingsSpeechRec:
+    completeMatchTimeout:
+      lit:
+        ms: 100
+    incompleteMatchTimeout:
+      lit:
+        ms: 1500
+    maxSpeechLengthTimeout:
+      lit:
+        seconds: 20
+    minConfidenceLevel:
+      lit: 50
+    asrCompanyDir: none
+    asrEnabledOnFlow: true
+    suppressRecording: true
+  menus:
+    - menu:
+        name: MAIN_MENU
+        refId: MAIN_MENU_14
+        audio:
+          tts: Press 1 for Customer Support. Press 2 for Sales
+        settingsMenu:
+          extensionDialingMaxDelay:
+            noValue: true
+          listenForExtensionDialing:
+            noValue: true
+          menuSelectionTimeout:
+            noValue: true
+          repeatCount:
+            noValue: true
+        settingsSpeechRec:
+          completeMatchTimeout:
+            noValue: true
+          incompleteMatchTimeout:
+            noValue: true
+          maxSpeechLengthTimeout:
+            noValue: true
+          minConfidenceLevel:
+            noValue: true
+        choices:
+          - menuTask:
+              name: TRANSFER_TO_SUPPORT
+              dtmf: digit_1
+              globalDtmf: false
+              globalSpeechRecTerms: false
+              task:
+                actions:
+                  - transferToAcd:
+                      name: Transfer to ACD
+                      targetQueue:
+                        lit:
+                          name: "{{support_queue}}"
+                      preTransferAudio:
+                        exp: AudioPlaybackOptions(ToAudioBlank(500), true)
+                      failureTransferAudio:
+                        exp: AudioPlaybackOptions(ToAudioBlank(500), true)
+                      priority:
+                        lit: 0
+                      preferredAgents:
+                        noValue: true
+                      languageSkill:
+                        noValue: true
+                      directAgent:
+                        noValue: true
+                      failureOutputs:
+                        errorType:
+                          noValue: true
+                        errorMessage:
+                          noValue: true
+                      skillExpressionFilters:
+                        noValue: true
+                  - disconnect:
+                      name: Disconnect
+          - menuTask:
+              name: TRANSFER_TO_SALES
+              dtmf: digit_2
+              globalDtmf: false
+              globalSpeechRecTerms: false
+              task:
+                actions:
+                  - transferToAcd:
+                      name: Transfer to ACD
+                      targetQueue:
+                        lit:
+                          name: "{{sales_queue}}"
+                      preTransferAudio:
+                        exp: AudioPlaybackOptions(ToAudioBlank(500), true)
+                      failureTransferAudio:
+                        exp: AudioPlaybackOptions(ToAudioBlank(500), true)
+                      priority:
+                        lit: 0
+                      preferredAgents:
+                        noValue: true
+                      languageSkill:
+                        noValue: true
+                      directAgent:
+                        noValue: true
+                      failureOutputs:
+                        errorType:
+                          noValue: true
+                        errorMessage:
+                          noValue: true
+                      skillExpressionFilters:
+                        noValue: true
+                  - disconnect:
+                      name: Disconnect
+  tasks:
+    - task:
+        name: STARTING_TASK
+        refId: STARTING_TASK_12
+        actions:
+          - playAudio:
+              name: Play Audio
+              audio:
+                tts: Thank you for calling Direct TV , customer happiness center
+          - jumpToTask:
+              name: Jump to Reusable Task
+              targetTaskRef: "/inboundCall/tasks/task[STARTING_TASK_12]"
