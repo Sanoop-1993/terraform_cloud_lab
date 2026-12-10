@@ -1,0 +1,50 @@
+# Save as: .github/workflows/deploy_flow_genesys_dev.yml
+# Lesson: apply WITHOUT remote state. The runner is deleted after the run, so the
+# local state file is lost and Terraform forgets the flow it created.
+name: Deploy flow in Genesys Dev (Stateless)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VERSION: "1.17.2"
+
+jobs:
+  deploy-dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    defaults:
+      run:
+        working-directory: environments/dev
+    env:
+      TF_VAR_oauth_client_id: ${{ secrets.GENESYS_OAUTH_CLIENT_ID }}
+      TF_VAR_oauth_client_secret: ${{ secrets.GENESYS_OAUTH_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: 0. Use local state for this lesson (ignore the GitLab backend)
+        run: rm -f backend.tf
+
+      - name: 1. Init (download the Genesys provider)
+        run: terraform init -input=false
+
+      - name: 2. Validate (check the code)
+        run: terraform validate
+
+      - name: 3. Plan (what would change?)
+        run: terraform plan -input=false
+
+      - name: 4. Apply (create the flow)
+        run: terraform apply -auto-approve -input=false
+
+      - name: 5. What does Terraform remember? (this file is deleted when the run ends)
+        run: terraform state list
