@@ -1,0 +1,198 @@
+# Save as: .github/workflows/deploy_flow_genesys_cicd_dev_and_prod_manual_approval.yml
+# CI/CD pipeline: deploy to DEV, wait for a manual approval, then deploy to PROD.
+# Starts by hand (Run workflow) OR automatically when the templates or Terraform change.
+name: Deploy flow in Genesys CICD (Dev, approval, Prod)
+
+on:
+  # Manual: Actions tab > this workflow > Run workflow
+  workflow_dispatch:
+  # Automatic: any change under genesys_templates (flow template now, queue files later)
+  # or environments (the Terraform code), pushed to main
+  push:
+    branches: [main]
+    paths:
+      - "genesys_templates/**"
+      - "environments/**"
+
+permissions:
+  contents: read
+
+# Never run two Terraform jobs at the same time (they share the GitLab states)
+concurrency:
+  group: terraform-cloud-lab
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VERSION: "1.17.2"
+  GENESYS_DOMAIN: "usw2.pure.cloud"
+
+jobs:
+  # 1) DEV
+  deploy-dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    defaults:
+      run:
+        working-directory: environments/dev
+    env:
+      FLOW_ADDRESS: genesyscloud_flow.dev_inbound_call_flow
+      TF_VAR_oauth_client_id: ${{ secrets.GENESYS_OAUTH_CLIENT_ID }}
+      TF_VAR_oauth_client_secret: ${{ secrets.GENESYS_OAUTH_CLIENT_SECRET }}
+      TF_HTTP_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_dev_config_state
+      TF_HTTP_LOCK_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_dev_config_state/lock
+      TF_HTTP_UNLOCK_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_dev_config_state/lock
+      TF_HTTP_LOCK_METHOD: POST
+      TF_HTTP_UNLOCK_METHOD: DELETE
+      TF_HTTP_RETRY_WAIT_MIN: "5"
+      TF_HTTP_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+      TF_HTTP_PASSWORD: ${{ secrets.GITLAB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: 1. Init (download the provider, connect to the GitLab state)
+        run: terraform init -input=false
+
+      - name: 2. Validate (check the code)
+        run: terraform validate
+
+      - name: 3. Forget the flow if it was deleted in Genesys
+        # If someone deleted the flow in Architect, drop the stale record so apply recreates it.
+        run: |
+          set +e
+          id=$(terraform state show -no-color "$FLOW_ADDRESS" 2>/dev/null | awk '$1=="id"{print $3}' | tr -d '"')
+          if [ -z "$id" ]; then
+            echo "No flow in state yet: apply will create it."
+            exit 0
+          fi
+          token=$(curl -s -u "$TF_VAR_oauth_client_id:$TF_VAR_oauth_client_secret" -d grant_type=client_credentials "https://login.${GENESYS_DOMAIN}/oauth/token" | jq -r '.access_token // empty')
+          if [ -z "$token" ]; then
+            echo "Could not get a Genesys token for the check: continuing to apply."
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "https://api.${GENESYS_DOMAIN}/api/v2/flows/$id")
+          echo "Flow $id: Genesys answered HTTP $code"
+          if [ "$code" = "410" ] || [ "$code" = "404" ]; then
+            echo "Flow was deleted in Genesys: removing it from state so it is recreated."
+            terraform state rm "$FLOW_ADDRESS"
+          fi
+          exit 0
+
+      - name: 4. Plan (what would change?)
+        # Safety net: if the flow was deleted in Genesys and step 3 did not catch it,
+        # the plan fails with "has been deleted". Drop the stale record and plan again,
+        # so the flow is recreated instead of the run failing.
+        run: |
+          set +e
+          terraform plan -input=false -no-color 2>&1 | tee plan.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ] && grep -q "has been deleted" plan.log; then
+            echo "Flow was deleted in Genesys: removing it from state so it is recreated."
+            terraform state rm "$FLOW_ADDRESS" || exit 1
+            terraform plan -input=false
+            exit $?
+          fi
+          exit $rc
+
+      - name: 5. Apply (create or update in DEV)
+        run: terraform apply -auto-approve -input=false
+
+  # 2) The Cekura test job goes here later (test-dev).
+  #    Then deploy-prod will list it under "needs", so prod only starts if the tests pass.
+
+  # 3) MANUAL APPROVAL (works on a private repo: no Required reviewers needed).
+  #    A GitHub Issue is opened and assigned to the approver. The pipeline waits until
+  #    the approver comments "approve" (or "yes"). "deny" or "no" stops the pipeline.
+  #    Nothing is deployed to prod while this job waits.
+  approve-prod:
+    needs: deploy-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 60   # no answer within an hour: the job fails and prod is skipped
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.token }}
+          approvers: ${{ github.repository_owner }}
+          minimum-approvals: 1
+          issue-title: "Approve deploying the flow to PROD (run ${{ github.run_number }})"
+          issue-body: "The DEV deployment succeeded. Reply approve (or yes) to deploy to PROD, or deny (or no) to stop."
+
+  # 4) PROD: starts only after the approval job succeeds.
+  deploy-prod:
+    needs: [deploy-dev, approve-prod]
+    runs-on: ubuntu-latest
+    environment: prod
+    defaults:
+      run:
+        working-directory: environments/prod
+    env:
+      FLOW_ADDRESS: genesyscloud_flow.prod_inbound_call_flow
+      TF_VAR_oauth_client_id: ${{ secrets.GENESYS_OAUTH_CLIENT_ID }}
+      TF_VAR_oauth_client_secret: ${{ secrets.GENESYS_OAUTH_CLIENT_SECRET }}
+      TF_HTTP_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_prod_config_state
+      TF_HTTP_LOCK_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_prod_config_state/lock
+      TF_HTTP_UNLOCK_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_prod_config_state/lock
+      TF_HTTP_LOCK_METHOD: POST
+      TF_HTTP_UNLOCK_METHOD: DELETE
+      TF_HTTP_RETRY_WAIT_MIN: "5"
+      TF_HTTP_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+      TF_HTTP_PASSWORD: ${{ secrets.GITLAB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: 1. Init (download the provider, connect to the GitLab state)
+        run: terraform init -input=false
+
+      - name: 2. Validate (check the code)
+        run: terraform validate
+
+      - name: 3. Forget the flow if it was deleted in Genesys
+        run: |
+          set +e
+          id=$(terraform state show -no-color "$FLOW_ADDRESS" 2>/dev/null | awk '$1=="id"{print $3}' | tr -d '"')
+          if [ -z "$id" ]; then
+            echo "No flow in state yet: apply will create it."
+            exit 0
+          fi
+          token=$(curl -s -u "$TF_VAR_oauth_client_id:$TF_VAR_oauth_client_secret" -d grant_type=client_credentials "https://login.${GENESYS_DOMAIN}/oauth/token" | jq -r '.access_token // empty')
+          if [ -z "$token" ]; then
+            echo "Could not get a Genesys token for the check: continuing to apply."
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "https://api.${GENESYS_DOMAIN}/api/v2/flows/$id")
+          echo "Flow $id: Genesys answered HTTP $code"
+          if [ "$code" = "410" ] || [ "$code" = "404" ]; then
+            echo "Flow was deleted in Genesys: removing it from state so it is recreated."
+            terraform state rm "$FLOW_ADDRESS"
+          fi
+          exit 0
+
+      - name: 4. Plan (what would change?)
+        # Safety net: if the flow was deleted in Genesys and step 3 did not catch it,
+        # the plan fails with "has been deleted". Drop the stale record and plan again,
+        # so the flow is recreated instead of the run failing.
+        run: |
+          set +e
+          terraform plan -input=false -no-color 2>&1 | tee plan.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ] && grep -q "has been deleted" plan.log; then
+            echo "Flow was deleted in Genesys: removing it from state so it is recreated."
+            terraform state rm "$FLOW_ADDRESS" || exit 1
+            terraform plan -input=false
+            exit $?
+          fi
+          exit $rc
+
+      - name: 5. Apply (create or update in PROD)
+        run: terraform apply -auto-approve -input=false
