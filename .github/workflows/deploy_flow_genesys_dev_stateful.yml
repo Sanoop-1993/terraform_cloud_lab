@@ -1,0 +1,97 @@
+# Save as: .github/workflows/deploy_flow_genesys_dev_stateful.yml
+# Lesson: apply WITH remote state. The state file now lives in GitLab, so it
+# survives after the runner is deleted and the next run remembers the flow.
+name: Deploy flow in Genesys Dev (Stateful)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-cloud-lab
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VERSION: "1.17.2"
+  GENESYS_DOMAIN: "usw2.pure.cloud"
+
+jobs:
+  deploy-dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    defaults:
+      run:
+        working-directory: environments/dev
+    env:
+      FLOW_ADDRESS: genesyscloud_flow.dev_inbound_call_flow
+      TF_VAR_oauth_client_id: ${{ secrets.GENESYS_OAUTH_CLIENT_ID }}
+      TF_VAR_oauth_client_secret: ${{ secrets.GENESYS_OAUTH_CLIENT_SECRET }}
+      # WHERE the state lives: one named state per environment in GitLab
+      TF_HTTP_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_dev_config_state
+      TF_HTTP_LOCK_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_dev_config_state/lock
+      TF_HTTP_UNLOCK_ADDRESS: https://gitlab.com/api/v4/projects/${{ vars.GITLAB_PROJECT_ID }}/terraform/state/genesys_dev_config_state/lock
+      TF_HTTP_LOCK_METHOD: POST
+      TF_HTTP_UNLOCK_METHOD: DELETE
+      TF_HTTP_RETRY_WAIT_MIN: "5"
+      TF_HTTP_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+      TF_HTTP_PASSWORD: ${{ secrets.GITLAB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: 1. Init (download the provider and connect to the GitLab state)
+        run: terraform init -input=false
+
+      - name: 2. Validate (check the code)
+        run: terraform validate
+
+      - name: 3. Forget the flow if it was deleted in Genesys
+        # Quick check: ask Genesys whether the flow in our state still exists.
+        # If it was deleted (HTTP 410/404), drop the stale record so apply recreates it.
+        run: |
+          set +e
+          id=$(terraform state show -no-color "$FLOW_ADDRESS" 2>/dev/null | awk '$1=="id"{print $3}' | tr -d '"')
+          if [ -z "$id" ]; then
+            echo "No flow in state yet: apply will create it."
+            exit 0
+          fi
+          token=$(curl -s -u "$TF_VAR_oauth_client_id:$TF_VAR_oauth_client_secret" -d grant_type=client_credentials "https://login.${GENESYS_DOMAIN}/oauth/token" | jq -r '.access_token // empty')
+          if [ -z "$token" ]; then
+            echo "Could not get a Genesys token for the check: continuing to apply."
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "https://api.${GENESYS_DOMAIN}/api/v2/flows/$id")
+          echo "Flow $id: Genesys answered HTTP $code"
+          if [ "$code" = "410" ] || [ "$code" = "404" ]; then
+            echo "Flow was deleted in Genesys: removing it from state so it is recreated."
+            terraform state rm "$FLOW_ADDRESS"
+          fi
+          exit 0
+
+      - name: 4. Plan (what would change?)
+        # Safety net: if step 3 did not catch a deleted flow, the plan fails with
+        # "has been deleted". Drop the stale record and plan again so it is recreated.
+        run: |
+          set +e
+          terraform plan -input=false -no-color 2>&1 | tee plan.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ] && grep -q "has been deleted" plan.log; then
+            echo "Flow was deleted in Genesys: removing it from state so it is recreated."
+            terraform state rm "$FLOW_ADDRESS" || exit 1
+            terraform plan -input=false
+            exit $?
+          fi
+          exit $rc
+
+      - name: 5. Apply (create or update the flow)
+        run: terraform apply -auto-approve -input=false
+
+      - name: 6. What does Terraform remember? (now stored in GitLab)
+        run: terraform state list
