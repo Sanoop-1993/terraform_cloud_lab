@@ -193,7 +193,7 @@ inboundCall:
           - playAudio:
               name: Play Audio
               audio:
-                tts: Thank you for calling Direct TV
+                tts: Thank you for calling Direct TV, We are happy to help.
           - jumpToTask:
               name: Jump to Reusable Task
               targetTaskRef: "/inboundCall/tasks/task[STARTING_TASK_12]"
